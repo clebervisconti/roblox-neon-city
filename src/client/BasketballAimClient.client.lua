@@ -1,4 +1,4 @@
--- Hold the shoot button to show a white aim arc, adjust it, then release to throw.
+-- Hold the shoot button to show a white aim arc, move the aim point, then release to throw.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -12,10 +12,7 @@ local remotes = ReplicatedStorage:WaitForChild("Remotes")
 local shootRemote = remotes:WaitForChild("BasketballShoot")
 
 local aiming = false
-local holdStarted = 0
-local yawOffset = 0
-local pitchOffset = 0
-local extraPower = 0
+local aimPoint = nil
 local lastMouse = nil
 local lastShotAt = 0
 
@@ -40,6 +37,20 @@ for i = 1, Aim.SAMPLE_COUNT do
 	bead.Parent = folder
 	parts[i] = bead
 end
+
+local marker = Instance.new("Part")
+marker.Name = "AimPoint"
+marker.Shape = Enum.PartType.Ball
+marker.Size = Vector3.new(0.7, 0.7, 0.7)
+marker.Anchored = true
+marker.CanCollide = false
+marker.CanQuery = false
+marker.CanTouch = false
+marker.CastShadow = false
+marker.Material = Enum.Material.SmoothPlastic
+marker.Color = Aim.ARC_COLOR
+marker.Transparency = 1
+marker.Parent = folder
 
 local hintGui = Instance.new("ScreenGui")
 hintGui.Name = "BasqueteMiraHUD"
@@ -66,6 +77,7 @@ local function hideArc()
 	for _, bead in ipairs(parts) do
 		bead.Transparency = 1
 	end
+	marker.Transparency = 1
 	hint.Visible = false
 end
 
@@ -82,28 +94,42 @@ local function ballPart()
 	return model:FindFirstChildWhichIsA("BasePart", true)
 end
 
-local function currentPower()
-	local held = math.clamp((os.clock() - holdStarted) / 1.15, 0, 1)
-	return Aim.clampPower(0.28 + held * 0.62 + extraPower)
-end
-
-local function currentDirection()
+local function defaultAimPoint(origin)
 	local camera = workspace.CurrentCamera
-	if not camera then
-		return Vector3.new(0, 0.4, -1)
-	end
-	local look = camera.CFrame.LookVector
+	local look = camera and camera.CFrame.LookVector or Vector3.new(0, 0.2, -1)
 	local flat = Vector3.new(look.X, 0, look.Z)
 	if flat.Magnitude < 0.05 then
 		flat = Vector3.new(0, 0, -1)
 	else
 		flat = flat.Unit
 	end
-	local yaw = math.atan2(-flat.X, -flat.Z) + yawOffset
-	local pitch = math.asin(math.clamp(look.Y, -1, 1)) + pitchOffset
-	pitch = math.clamp(pitch, Aim.MIN_PITCH, Aim.MAX_PITCH)
-	local dir = Vector3.new(-math.sin(yaw) * math.cos(pitch), math.sin(pitch), -math.cos(yaw) * math.cos(pitch))
-	return dir
+	-- Start high enough that the player can lift the point onto the hoop.
+	return origin + flat * 16 + Vector3.new(0, 8, 0)
+end
+
+local function moveAim(studsRight, studsUp, studsForward)
+	local ball = ballPart()
+	if not ball or not aimPoint then
+		return
+	end
+	local camera = workspace.CurrentCamera
+	local right = camera and camera.CFrame.RightVector or Vector3.xAxis
+	local up = Vector3.yAxis
+	local forward = camera and camera.CFrame.LookVector or Vector3.new(0, 0, -1)
+	local flatForward = Vector3.new(forward.X, 0, forward.Z)
+	if flatForward.Magnitude < 0.05 then
+		flatForward = Vector3.new(0, 0, -1)
+	else
+		flatForward = flatForward.Unit
+	end
+	local flatRight = Vector3.new(right.X, 0, right.Z)
+	if flatRight.Magnitude < 0.05 then
+		flatRight = Vector3.new(1, 0, 0)
+	else
+		flatRight = flatRight.Unit
+	end
+	aimPoint += flatRight * studsRight + up * studsUp + flatForward * studsForward
+	aimPoint = Aim.clampAimPoint(ball.Position, aimPoint)
 end
 
 local function drawArc()
@@ -116,16 +142,22 @@ local function drawArc()
 		hideArc()
 		return
 	end
-	local velocity = Aim.launchVelocity(ball.Position, currentDirection(), currentPower())
-	if not velocity then
+	if not aimPoint then
+		aimPoint = Aim.clampAimPoint(ball.Position, defaultAimPoint(ball.Position))
+	else
+		aimPoint = Aim.clampAimPoint(ball.Position, aimPoint)
+	end
+	local points = Aim.sampleArcToTarget(ball.Position, aimPoint, workspace.Gravity, Aim.SAMPLE_COUNT)
+	if not points then
 		hideArc()
 		return
 	end
-	local points = Aim.sampleArc(ball.Position, velocity, workspace.Gravity, Aim.SAMPLE_COUNT)
 	for i, bead in ipairs(parts) do
 		bead.Position = points[i]
 		bead.Transparency = Aim.ARC_TRANSPARENCY
 	end
+	marker.Position = aimPoint
+	marker.Transparency = 0.35
 	hint.Text = "Segure para mirar  |  Mova a câmera  |  Solte para arremessar"
 	hint.Visible = true
 end
@@ -138,10 +170,10 @@ local function beginAim()
 		return
 	end
 	aiming = true
-	holdStarted = os.clock()
-	yawOffset = 0
-	pitchOffset = 0
-	extraPower = 0
+	local ball = ballPart()
+	if ball then
+		aimPoint = Aim.clampAimPoint(ball.Position, defaultAimPoint(ball.Position))
+	end
 	lastMouse = UserInputService:GetMouseLocation()
 	drawArc()
 end
@@ -151,17 +183,18 @@ local function finishAim()
 		return
 	end
 	aiming = false
-	local direction = currentDirection()
-	local power = currentPower()
+	local target = aimPoint
 	hideArc()
-	if player:GetAttribute("BasketballHolding") == true and os.clock() - lastShotAt > 0.35 then
+	if player:GetAttribute("BasketballHolding") == true and target and os.clock() - lastShotAt > 0.35 then
 		lastShotAt = os.clock()
-		shootRemote:FireServer(direction, power)
+		shootRemote:FireServer(target)
 	end
+	aimPoint = nil
 end
 
 local function cancelAim()
 	aiming = false
+	aimPoint = nil
 	hideArc()
 end
 
@@ -201,15 +234,14 @@ UserInputService.InputChanged:Connect(function(input)
 		local now = Vector2.new(input.Position.X, input.Position.Y)
 		if lastMouse then
 			local delta = now - lastMouse
-			yawOffset += delta.X * 0.0035
-			pitchOffset -= delta.Y * 0.0035
+			-- Mouse up raises the aim point so it can reach hoop height.
+			moveAim(delta.X * 0.045, -delta.Y * 0.045, 0)
 		end
 		lastMouse = now
 	elseif input.UserInputType == Enum.UserInputType.MouseWheel then
-		extraPower = math.clamp(extraPower + input.Position.Z * 0.06, -0.2, 0.25)
+		moveAim(0, 0, input.Position.Z * 1.4)
 	elseif input.KeyCode == Enum.KeyCode.Thumbstick2 then
-		yawOffset += input.Position.X * 0.04
-		pitchOffset += input.Position.Y * 0.04
+		moveAim(input.Position.X * 0.55, input.Position.Y * 0.55, 0)
 	end
 end)
 

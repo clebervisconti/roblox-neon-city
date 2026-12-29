@@ -43,18 +43,17 @@ local function ignoreCharacter(ball, character)
 	end
 end
 
-shootRemote.OnServerEvent:Connect(function(player, aimDirection, power)
+shootRemote.OnServerEvent:Connect(function(player, aimPoint)
 	-- Legacy click-to-shoot (no aim) stays with BasketballGameplay.
-	if aimDirection == nil then
+	if aimPoint == nil then
 		return
 	end
 	if typeof(player) ~= "Instance" or not player:IsA("Player") then
 		return
 	end
-	if not Aim.isFiniteVector(aimDirection) then
+	if not Aim.isFiniteVector(aimPoint) then
 		return
 	end
-	power = Aim.clampPower(power)
 
 	local now = os.clock()
 	if lastShot[player] and now - lastShot[player] < 0.4 then
@@ -82,7 +81,7 @@ shootRemote.OnServerEvent:Connect(function(player, aimDirection, power)
 	local level = player:GetAttribute("Level")
 	local xp = player:GetAttribute("XP")
 	local xpToNext = player:GetAttribute("XPToNextLevel")
-	local shot = Aim.evaluateShot(origin, aimDirection, power, hoops, level, xp, xpToNext, workspace.Gravity)
+	local shot = Aim.evaluateShot(origin, aimPoint, hoops, level, xp, xpToNext, workspace.Gravity)
 	if not shot or not shot.hoop then
 		notice:FireClient(player, "Não há cesta por perto.")
 		return
