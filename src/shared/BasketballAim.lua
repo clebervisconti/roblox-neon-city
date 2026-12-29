@@ -1,4 +1,4 @@
--- Shared basketball aim math: trajectory, hoop check, and make chance.
+-- Shared basketball aim math: high parabola to the aim point, hoop check, and make chance.
 -- Level and XP already live on the player as attributes from BasketballGameplay.
 
 local BasketballAim = {}
@@ -6,10 +6,10 @@ local BasketballAim = {}
 BasketballAim.ARC_TRANSPARENCY = 0.65
 BasketballAim.ARC_COLOR = Color3.new(1, 1, 1)
 BasketballAim.SAMPLE_COUNT = 18
-BasketballAim.MIN_SPEED = 28
-BasketballAim.MAX_SPEED = 62
-BasketballAim.MIN_PITCH = math.rad(18)
-BasketballAim.MAX_PITCH = math.rad(68)
+BasketballAim.MIN_AIM_DISTANCE = 6
+BasketballAim.MAX_AIM_DISTANCE = 70
+BasketballAim.MIN_AIM_HEIGHT = -2
+BasketballAim.MAX_AIM_HEIGHT = 22
 BasketballAim.EXACT_RADIUS = 1.15
 BasketballAim.TOWARD_RADIUS = 4.5
 BasketballAim.CLOSE_DISTANCE = 10
@@ -88,25 +88,40 @@ function BasketballAim.makeChance(level, xp, xpToNext, distance, closestToHoop)
 	return math.clamp(chance, 0.05, 1), quality, skill
 end
 
-function BasketballAim.launchVelocity(origin, direction, power)
-	if not BasketballAim.isFiniteVector(origin) or not BasketballAim.isFiniteVector(direction) then
+function BasketballAim.clampAimPoint(origin, aimPoint)
+	if not BasketballAim.isFiniteVector(origin) or not BasketballAim.isFiniteVector(aimPoint) then
 		return nil
 	end
-	if direction.Magnitude < 0.05 then
-		return nil
-	end
-	local look = direction.Unit
-	local flat = Vector3.new(look.X, 0, look.Z)
-	if flat.Magnitude < 0.05 then
+	local delta = aimPoint - origin
+	local flat = Vector3.new(delta.X, 0, delta.Z)
+	local distance = flat.Magnitude
+	if distance < 0.05 then
 		flat = Vector3.new(0, 0, -1)
+		distance = BasketballAim.MIN_AIM_DISTANCE
 	else
 		flat = flat.Unit
+		distance = math.clamp(distance, BasketballAim.MIN_AIM_DISTANCE, BasketballAim.MAX_AIM_DISTANCE)
 	end
-	local pitch = math.asin(math.clamp(look.Y, -1, 1))
-	pitch = math.clamp(pitch, BasketballAim.MIN_PITCH, BasketballAim.MAX_PITCH)
-	local aimed = (flat * math.cos(pitch) + Vector3.yAxis * math.sin(pitch)).Unit
-	local speed = BasketballAim.MIN_SPEED + (BasketballAim.MAX_SPEED - BasketballAim.MIN_SPEED) * BasketballAim.clampPower(power)
-	return aimed * speed
+	local height = math.clamp(delta.Y, BasketballAim.MIN_AIM_HEIGHT, BasketballAim.MAX_AIM_HEIGHT)
+	return origin + flat * distance + Vector3.new(0, height, 0)
+end
+
+function BasketballAim.flightTime(origin, target)
+	local distance = (target - origin).Magnitude
+	-- Longer hang than a flat toss so the held arc stays a high parabola.
+	return math.clamp(1.12 + distance / 48, 1.25, 1.95)
+end
+
+function BasketballAim.velocityToTarget(origin, target, gravity)
+	if not BasketballAim.isFiniteVector(origin) or not BasketballAim.isFiniteVector(target) then
+		return nil
+	end
+	gravity = gravity or workspace.Gravity
+	local flight = BasketballAim.flightTime(origin, target)
+	local delta = target - origin
+	-- Standard ballistic solve: longer flight makes a higher parabola that still lands on the aim point.
+	local velocity = Vector3.new(delta.X / flight, delta.Y / flight + 0.5 * gravity * flight, delta.Z / flight)
+	return velocity, flight
 end
 
 function BasketballAim.pointAt(origin, velocity, t, gravity)
@@ -114,19 +129,26 @@ function BasketballAim.pointAt(origin, velocity, t, gravity)
 	return origin + velocity * t + Vector3.new(0, -0.5 * gravity * t * t, 0)
 end
 
-function BasketballAim.sampleArc(origin, velocity, gravity, count)
+function BasketballAim.sampleArc(origin, velocity, gravity, count, flight)
 	count = count or BasketballAim.SAMPLE_COUNT
 	gravity = gravity or workspace.Gravity
+	flight = flight or 1.35
 	local points = table.create(count)
-	local flight = 1.35
-	if velocity.Y > 0 then
-		flight = math.clamp((2 * velocity.Y) / gravity + 0.35, 0.7, 2.2)
-	end
 	for i = 1, count do
 		local t = flight * ((i - 1) / (count - 1))
 		points[i] = BasketballAim.pointAt(origin, velocity, t, gravity)
 	end
 	return points, flight
+end
+
+function BasketballAim.sampleArcToTarget(origin, target, gravity, count)
+	local velocity, flight = BasketballAim.velocityToTarget(origin, target, gravity)
+	if not velocity then
+		return nil
+	end
+	local points = BasketballAim.sampleArc(origin, velocity, gravity, count or BasketballAim.SAMPLE_COUNT, flight)
+	points[#points] = target
+	return points, flight, velocity
 end
 
 function BasketballAim.closestApproach(points, hoopPosition)
@@ -168,21 +190,28 @@ function BasketballAim.closestHoop(position, hoops)
 	return selected, distance
 end
 
-function BasketballAim.evaluateShot(origin, direction, power, hoops, level, xp, xpToNext, gravity)
-	local velocity = BasketballAim.launchVelocity(origin, direction, power)
-	if not velocity then
+function BasketballAim.evaluateShot(origin, aimPoint, hoops, level, xp, xpToNext, gravity)
+	local target = BasketballAim.clampAimPoint(origin, aimPoint)
+	if not target then
 		return nil
 	end
-	local points = BasketballAim.sampleArc(origin, velocity, gravity)
+	local points, flight, velocity = BasketballAim.sampleArcToTarget(origin, target, gravity)
+	if not points then
+		return nil
+	end
 	local hoop, hoopDistance = BasketballAim.closestHoop(origin, hoops)
 	local closest = math.huge
 	if hoop then
-		closest = BasketballAim.closestApproach(points, hoop.Position)
+		local arcClosest = BasketballAim.closestApproach(points, hoop.Position)
+		local aimClosest = (target - hoop.Position).Magnitude
+		closest = math.min(arcClosest, aimClosest)
 	end
 	local chance, quality, skill = BasketballAim.makeChance(level, xp, xpToNext, hoopDistance or 0, closest)
 	return {
 		velocity = velocity,
+		flight = flight,
 		points = points,
+		target = target,
 		hoop = hoop,
 		hoopDistance = hoopDistance,
 		closest = closest,
@@ -194,6 +223,10 @@ end
 
 function BasketballAim.hoopVelocity(origin, hoopPosition, distance, gravity)
 	gravity = gravity or workspace.Gravity
+	local velocity = BasketballAim.velocityToTarget(origin, hoopPosition, gravity)
+	if velocity then
+		return velocity
+	end
 	local t = math.clamp(0.75 + distance / 85, 0.9, 1.55)
 	local delta = hoopPosition - origin
 	return Vector3.new(delta.X / t, delta.Y / t + 0.5 * gravity * t, delta.Z / t)
